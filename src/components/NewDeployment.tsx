@@ -69,10 +69,22 @@ const DO_DROPLET_SIZES = [
   { slug: "s-8vcpu-16gb", label: "8 vCPU, 16GB RAM, 320GB SSD", price: "$96/mo" },
 ];
 
+const BYOS_TEMPLATE: Template = {
+  id: "__byos__",
+  name: "Current Machine (Local / BYOS)",
+  description: "Deploy OpenClaw directly to this machine",
+  builtIn: true,
+  createdAt: new Date().toISOString(),
+  provider: "byos",
+  aiProvider: "",
+  model: "",
+  channel: "telegram",
+};
+
 function getStepList(provider: Provider, activeTemplate: Template | null, editMode?: "edit" | "fork"): Step[] {
   if (editMode === "edit") {
     // Edit mode: skip template_choice, name, provider, ai_provider
-    const steps: Step[] = ["api_key_choose"];
+    const steps: Step[] = provider === "byos" ? [] : ["api_key_choose"];
     if (provider === "digitalocean") {
       steps.push("droplet_size");
     }
@@ -82,7 +94,10 @@ function getStepList(provider: Provider, activeTemplate: Template | null, editMo
 
   if (editMode === "fork") {
     // Fork mode: skip template_choice, provider, ai_provider
-    const steps: Step[] = ["name", "api_key_choose"];
+    const steps: Step[] = ["name"];
+    if (provider !== "byos") {
+      steps.push("api_key_choose");
+    }
     if (provider === "digitalocean") {
       steps.push("droplet_size");
     }
@@ -93,14 +108,20 @@ function getStepList(provider: Provider, activeTemplate: Template | null, editMo
   const base: Step[] = ["template_choice"];
 
   if (!activeTemplate) {
-    base.push("name", "provider", "api_key_choose");
+    base.push("name", "provider");
+    if (provider !== "byos") {
+      base.push("api_key_choose");
+    }
     if (provider === "digitalocean") {
       base.push("droplet_size");
     }
     base.push("ai_provider", "ai_api_key_choose", "model", "telegram_token_choose", "telegram_allow_choose", "tailscale", "confirm");
   } else {
     // Template active: skip provider, ai_provider (auto-set from template)
-    base.push("name", "api_key_choose");
+    base.push("name");
+    if (activeTemplate.provider !== "byos") {
+      base.push("api_key_choose");
+    }
     if (activeTemplate.provider === "digitalocean") {
       base.push("droplet_size");
     }
@@ -145,7 +166,12 @@ export function NewDeployment({ context }: Props) {
 
   const [step, setStep] = useState<Step>(() => {
     if (context.editingDeployment) {
-      return context.editingDeployment.mode === "edit" ? "api_key_choose" : "name";
+      if (context.editingDeployment.mode === "edit") {
+        return context.editingDeployment.config.provider === "byos"
+          ? "ai_api_key_choose"
+          : "api_key_choose";
+      }
+      return "name";
     }
     if (context.selectedTemplate) return "name";
     return "template_choice";
@@ -281,7 +307,8 @@ export function NewDeployment({ context }: Props) {
     try {
       const templates = getAllTemplates();
       const choices: Array<{ label: string; template: Template | null }> = [
-        { label: "Blank configuration", template: null },
+        { label: "Current Machine (Local / BYOS)", template: BYOS_TEMPLATE },
+        { label: "Blank configuration (Remote VPS)", template: null },
         ...templates.map((tmpl) => ({
           label: `${tmpl.name} ${tmpl.builtIn ? "[built-in]" : "[custom]"}`,
           template: tmpl,
@@ -289,7 +316,10 @@ export function NewDeployment({ context }: Props) {
       ];
       setTemplateChoices(choices);
     } catch {
-      setTemplateChoices([{ label: "Blank configuration", template: null }]);
+      setTemplateChoices([
+        { label: "Current Machine (Local / BYOS)", template: BYOS_TEMPLATE },
+        { label: "Blank configuration (Remote VPS)", template: null },
+      ]);
     }
   }, []);
 
@@ -335,7 +365,7 @@ export function NewDeployment({ context }: Props) {
 
     debugLog(`handleConfirmFromRef CALLED: apiKey.length=${s.apiKey?.length ?? "null"}`);
 
-    if (!s.apiKey.trim()) {
+    if (s.provider !== "byos" && !s.apiKey.trim()) {
       setError("API key is missing. Please go back and re-enter your API key.");
       setStep("api_key_choose");
       return;
@@ -389,6 +419,7 @@ export function NewDeployment({ context }: Props) {
           region: tmpl?.digitalocean?.region ?? "nyc1",
           image: tmpl?.digitalocean?.image ?? "ubuntu-24-04-x64",
         } : undefined,
+        byos: s.provider === "byos" ? { target: "127.0.0.1" } : undefined,
         openclawConfig: undefined,
         skipTailscale: !s.enableTailscale,
         openclawAgent: {
@@ -484,6 +515,8 @@ export function NewDeployment({ context }: Props) {
       } else if (key.name === "escape") {
         if (currentState.provider === "digitalocean") {
           setStep("droplet_size");
+        } else if (currentState.provider === "byos") {
+          setStep(currentState.activeTemplate ? "name" : "provider");
         } else {
           setStep("api_key_choose");
         }
@@ -540,7 +573,11 @@ export function NewDeployment({ context }: Props) {
           })();
         }
       } else if (key.name === "escape") {
-        setStep(currentState.activeTemplate ? "name" : "provider");
+        if (currentState.activeTemplate) {
+          setStep("name");
+        } else {
+          setStep("provider");
+        }
       }
     } else if (currentState.step === "ai_api_key_choose") {
       const keys = currentState.savedAiKeys;
@@ -564,9 +601,19 @@ export function NewDeployment({ context }: Props) {
         }
       } else if (key.name === "escape") {
         if (currentState.activeTemplate) {
-          setStep(currentState.provider === "digitalocean" ? "droplet_size" : "api_key_choose");
+          if (currentState.provider === "digitalocean") {
+            setStep("droplet_size");
+          } else if (currentState.provider === "byos") {
+            setStep("name");
+          } else {
+            setStep("api_key_choose");
+          }
         } else {
-          setStep("ai_provider");
+          if (currentState.provider === "byos") {
+            setStep("provider");
+          } else {
+            setStep("ai_provider");
+          }
         }
       }
     } else if (currentState.step === "telegram_token_choose") {
@@ -681,16 +728,25 @@ export function NewDeployment({ context }: Props) {
     }
     setError(null);
     if (activeTemplate) {
-      // Skip provider step when template is active
-      setStep("api_key_choose");
+      if (activeTemplate.provider === "byos") {
+        setStep("ai_provider");
+      } else {
+        // Skip provider step when template is active
+        setStep("api_key_choose");
+      }
     } else {
       setStep("provider");
     }
   };
 
   const handleProviderSubmit = () => {
-    setProvider(SUPPORTED_PROVIDERS[selectedProviderIndex]);
-    setStep("api_key_choose");
+    const selected = SUPPORTED_PROVIDERS[selectedProviderIndex];
+    setProvider(selected);
+    if (selected === "byos") {
+      setStep("ai_provider");
+    } else {
+      setStep("api_key_choose");
+    }
   };
 
   const handleApiKeySubmit = async () => {
@@ -836,11 +892,13 @@ export function NewDeployment({ context }: Props) {
   };
 
   const getApiKeyLabel = (): string => {
+    if (provider === "byos") return "No Cloud API Key Required";
     if (provider === "digitalocean") return "DigitalOcean API Token";
     return "Hetzner API Key";
   };
 
   const getApiKeyHelpUrl = (): string => {
+    if (provider === "byos") return "";
     if (provider === "digitalocean") {
       return "https://docs.digitalocean.com/reference/api/create-personal-access-token/";
     }
@@ -848,6 +906,7 @@ export function NewDeployment({ context }: Props) {
   };
 
   const getServerSpecsLabel = (): string => {
+    if (provider === "byos") return "Current machine";
     if (provider === "digitalocean") {
       const size = DO_DROPLET_SIZES[selectedDropletSizeIndex];
       return `${size.slug} (${size.label})`;
@@ -856,6 +915,7 @@ export function NewDeployment({ context }: Props) {
   };
 
   const getLocationLabel = (): string => {
+    if (provider === "byos") return "127.0.0.1 (localhost)";
     if (provider === "digitalocean") return "NYC1 (New York 1)";
     return "Ashburn, VA (US East)";
   };
@@ -951,7 +1011,11 @@ export function NewDeployment({ context }: Props) {
             >
               {SUPPORTED_PROVIDERS.map((p, i) => {
                 const isSelected = i === selectedProviderIndex;
-                const desc = p === "hetzner" ? "Recommended - US East" : "NYC1 - New York";
+                const desc = p === "hetzner"
+                  ? "Recommended - US East"
+                  : p === "digitalocean"
+                    ? "NYC1 - New York"
+                    : "Current host via localhost";
                 return (
                   <box key={p} flexDirection="row" backgroundColor={isSelected ? t.selection.bg : undefined}>
                     <text fg={isSelected ? t.selection.indicator : t.fg.primary}>{isSelected ? ">" : " "} </text>
@@ -1578,7 +1642,9 @@ export function NewDeployment({ context }: Props) {
               </box>
               <box flexDirection="row">
                 <text fg={t.fg.secondary} width={20}>OS:</text>
-                <text fg={t.fg.primary}>Ubuntu 24.04 LTS</text>
+                <text fg={t.fg.primary}>
+                  {provider === "byos" ? "Detected at deploy time" : "Ubuntu 24.04 LTS"}
+                </text>
               </box>
               <box flexDirection="row">
                 <text fg={t.fg.secondary} width={20}>AI Provider:</text>

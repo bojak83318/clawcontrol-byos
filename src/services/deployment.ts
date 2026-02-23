@@ -13,22 +13,43 @@ import {
   generateSSHKeyPair,
   saveSSHKeyPair,
   loadSSHKeyPair,
+  loadSystemSSHKey,
   createSSHConnection,
   waitForSSH,
   type SSHConnection,
 } from "./ssh.js";
 import { randomBytes } from "crypto";
+import { userInfo } from "os";
 import { createHetznerClient, HetznerAPIError } from "../providers/hetzner/api.js";
 import { createDigitalOceanClient, DigitalOceanAPIError } from "../providers/digitalocean/api.js";
 import * as SetupScripts from "./setup/index.js";
 
 const MAX_RETRIES = 3;
-const CHECKPOINT_ORDER: CheckpointName[] = [
+const REMOTE_CHECKPOINT_ORDER: CheckpointName[] = [
   "server_created",
   "ssh_key_uploaded",
   "ssh_connected",
   "swap_configured",
   "system_updated",
+  "dependencies_installed",
+  "nvm_installed",
+  "node_installed",
+  "pnpm_installed",
+  "chrome_installed",
+  "openclaw_installed",
+  "openclaw_configured",
+  "tailscale_installed",
+  "tailscale_authenticated",
+  "tailscale_configured",
+  "daemon_started",
+  "completed",
+];
+
+const BYOS_CHECKPOINT_ORDER: CheckpointName[] = [
+  "ssh_connected",
+  "swap_configured",
+  "system_updated",
+  "dependencies_installed",
   "nvm_installed",
   "node_installed",
   "pnpm_installed",
@@ -77,17 +98,20 @@ export class DeploymentError extends Error {
 /**
  * Get the last completed checkpoint for a deployment
  */
-export function getLastCheckpoint(state: DeploymentState): CheckpointName | null {
+export function getLastCheckpoint(
+  state: DeploymentState,
+  checkpointOrder: CheckpointName[] = REMOTE_CHECKPOINT_ORDER
+): CheckpointName | null {
   if (state.checkpoints.length === 0) {
     return null;
   }
 
   // Sort by order and return the last one
   const sorted = state.checkpoints
-    .filter((cp) => CHECKPOINT_ORDER.includes(cp.name))
+    .filter((cp) => checkpointOrder.includes(cp.name))
     .sort(
       (a, b) =>
-        CHECKPOINT_ORDER.indexOf(a.name) - CHECKPOINT_ORDER.indexOf(b.name)
+        checkpointOrder.indexOf(a.name) - checkpointOrder.indexOf(b.name)
     );
 
   return sorted.length > 0 ? sorted[sorted.length - 1].name : null;
@@ -96,19 +120,22 @@ export function getLastCheckpoint(state: DeploymentState): CheckpointName | null
 /**
  * Get the next checkpoint to execute
  */
-export function getNextCheckpoint(state: DeploymentState): CheckpointName {
-  const lastCheckpoint = getLastCheckpoint(state);
+export function getNextCheckpoint(
+  state: DeploymentState,
+  checkpointOrder: CheckpointName[] = REMOTE_CHECKPOINT_ORDER
+): CheckpointName {
+  const lastCheckpoint = getLastCheckpoint(state, checkpointOrder);
 
   if (!lastCheckpoint) {
-    return CHECKPOINT_ORDER[0];
+    return checkpointOrder[0];
   }
 
-  const currentIndex = CHECKPOINT_ORDER.indexOf(lastCheckpoint);
-  if (currentIndex === -1 || currentIndex >= CHECKPOINT_ORDER.length - 1) {
+  const currentIndex = checkpointOrder.indexOf(lastCheckpoint);
+  if (currentIndex === -1 || currentIndex >= checkpointOrder.length - 1) {
     return "completed";
   }
 
-  return CHECKPOINT_ORDER[currentIndex + 1];
+  return checkpointOrder[currentIndex + 1];
 }
 
 /**
@@ -160,14 +187,15 @@ export function getCheckpointRetryCount(
  */
 export function resetToCheckpoint(
   deploymentName: string,
-  checkpointName: CheckpointName
+  checkpointName: CheckpointName,
+  checkpointOrder: CheckpointName[] = REMOTE_CHECKPOINT_ORDER
 ): DeploymentState {
   const state = readDeploymentState(deploymentName);
-  const checkpointIndex = CHECKPOINT_ORDER.indexOf(checkpointName);
+  const checkpointIndex = checkpointOrder.indexOf(checkpointName);
 
   // Keep only checkpoints before the target
   const newCheckpoints = state.checkpoints.filter((cp) => {
-    const cpIndex = CHECKPOINT_ORDER.indexOf(cp.name);
+    const cpIndex = checkpointOrder.indexOf(cp.name);
     return cpIndex < checkpointIndex;
   });
 
@@ -191,6 +219,12 @@ export class DeploymentOrchestrator {
   private onSpawnTerminal: SpawnTerminalCallback;
   private tailscaleSkipped = false;
 
+  private getCheckpointOrder(): CheckpointName[] {
+    return this.deployment.config.provider === "byos"
+      ? BYOS_CHECKPOINT_ORDER
+      : REMOTE_CHECKPOINT_ORDER;
+  }
+
   constructor(
     deploymentName: string,
     onProgress: ProgressCallback,
@@ -210,8 +244,13 @@ export class DeploymentOrchestrator {
    * Run the full deployment workflow
    */
   async deploy(): Promise<void> {
+    if (this.deployment.config.provider === "byos") {
+      await this.setupLocalDeployment();
+    }
+
     const state = readDeploymentState(this.deploymentName);
-    const startCheckpoint = getNextCheckpoint(state);
+    const checkpointOrder = this.getCheckpointOrder();
+    const startCheckpoint = getNextCheckpoint(state, checkpointOrder);
 
     updateDeploymentState(this.deploymentName, {
       status: "provisioning",
@@ -231,10 +270,11 @@ export class DeploymentOrchestrator {
    * Execute deployment from a specific checkpoint
    */
   private async executeFromCheckpoint(startCheckpoint: CheckpointName): Promise<void> {
-    const startIndex = CHECKPOINT_ORDER.indexOf(startCheckpoint);
+    const checkpointOrder = this.getCheckpointOrder();
+    const startIndex = Math.max(0, checkpointOrder.indexOf(startCheckpoint));
 
-    for (let i = startIndex; i < CHECKPOINT_ORDER.length; i++) {
-      const checkpoint = CHECKPOINT_ORDER[i];
+    for (let i = startIndex; i < checkpointOrder.length; i++) {
+      const checkpoint = checkpointOrder[i];
       const state = readDeploymentState(this.deploymentName);
       let retryCount = getCheckpointRetryCount(state, checkpoint);
 
@@ -275,8 +315,8 @@ export class DeploymentOrchestrator {
             );
 
             if (shouldRetry) {
-              resetToCheckpoint(this.deploymentName, CHECKPOINT_ORDER[0]);
-              await this.executeFromCheckpoint(CHECKPOINT_ORDER[0]);
+              resetToCheckpoint(this.deploymentName, checkpointOrder[0], checkpointOrder);
+              await this.executeFromCheckpoint(checkpointOrder[0]);
               return;
             } else {
               throw new DeploymentError(
@@ -316,6 +356,9 @@ export class DeploymentOrchestrator {
         break;
       case "system_updated":
         await this.updateSystem();
+        break;
+      case "dependencies_installed":
+        await this.installDependencies();
         break;
       case "nvm_installed":
         await this.installNVM();
@@ -362,9 +405,22 @@ export class DeploymentOrchestrator {
       await this.createHetznerServer();
     } else if (config.provider === "digitalocean") {
       await this.createDigitalOceanServer();
+    } else if (config.provider === "byos") {
+      await this.setupLocalDeployment();
     } else {
       throw new Error(`Unsupported provider: ${config.provider}`);
     }
+  }
+
+  private async setupLocalDeployment(): Promise<void> {
+    const username = process.env.USER || userInfo().username || "root";
+    updateDeploymentState(this.deploymentName, {
+      serverId: undefined,
+      sshKeyId: undefined,
+      sshKeyFingerprint: undefined,
+      serverIp: "127.0.0.1",
+      username,
+    });
   }
 
   private async createHetznerServer(): Promise<void> {
@@ -574,6 +630,10 @@ export class DeploymentOrchestrator {
   }
 
   private async uploadSSHKey(): Promise<void> {
+    if (this.deployment.config.provider === "byos") {
+      return;
+    }
+
     // SSH key is uploaded as part of server creation
     // This checkpoint is for compatibility with resume from this point
     const state = readDeploymentState(this.deploymentName);
@@ -587,6 +647,18 @@ export class DeploymentOrchestrator {
 
     if (!state.serverIp) {
       throw new Error("Server IP not found in state");
+    }
+
+    if (this.deployment.config.provider === "byos") {
+      const username = state.username || process.env.USER || userInfo().username || "root";
+      const keyPair = loadSystemSSHKey();
+      if (!keyPair) {
+        throw new Error("System SSH key not found at ~/.ssh/id_ed25519");
+      }
+
+      this.sshConnection = createSSHConnection(state.serverIp, keyPair.privateKey, username);
+      await this.sshConnection.connect();
+      return;
     }
 
     const keyPair = loadSSHKeyPair(this.deploymentName);
@@ -616,6 +688,18 @@ export class DeploymentOrchestrator {
       throw new Error("Server IP not found in state");
     }
 
+    if (this.deployment.config.provider === "byos") {
+      const username = state.username || process.env.USER || userInfo().username || "root";
+      const keyPair = loadSystemSSHKey();
+      if (!keyPair) {
+        throw new Error("System SSH key not found at ~/.ssh/id_ed25519");
+      }
+
+      this.sshConnection = createSSHConnection(state.serverIp, keyPair.privateKey, username);
+      await this.sshConnection.connect();
+      return this.sshConnection;
+    }
+
     const keyPair = loadSSHKeyPair(this.deploymentName);
     if (!keyPair) {
       throw new Error("SSH key pair not found");
@@ -634,6 +718,19 @@ export class DeploymentOrchestrator {
   private async updateSystem(): Promise<void> {
     const ssh = await this.ensureSSHConnected();
     await SetupScripts.updateSystem(ssh);
+  }
+
+  private async installDependencies(): Promise<void> {
+    const ssh = await this.ensureSSHConnected();
+    const missing = await SetupScripts.checkDependencies(ssh);
+    if (missing.length === 0) {
+      return;
+    }
+    this.reportProgress(
+      "dependencies_installed",
+      `Installing missing dependencies: ${missing.join(", ")}`
+    );
+    await SetupScripts.installDependencies(ssh, missing);
   }
 
   private async installNVM(): Promise<void> {
@@ -665,10 +762,18 @@ export class DeploymentOrchestrator {
     const ssh = await this.ensureSSHConnected();
     const customConfig = this.deployment.config.openclawConfig;
     const agentConfig = this.deployment.config.openclawAgent;
+    const state = readDeploymentState(this.deploymentName);
+    const username = state.username;
 
     // Generate a secure gateway auth token for dashboard access
     const gatewayToken = randomBytes(32).toString("hex");
-    await SetupScripts.configureOpenClaw(ssh, customConfig, agentConfig, gatewayToken);
+    await SetupScripts.configureOpenClaw(
+      ssh,
+      customConfig,
+      agentConfig,
+      gatewayToken,
+      username
+    );
 
     // Persist the token locally so /dashboard can use it without SSH
     updateDeploymentState(this.deploymentName, { gatewayToken });
@@ -676,7 +781,7 @@ export class DeploymentOrchestrator {
     // Write the environment file with the AI provider API key
     if (agentConfig) {
       this.reportProgress("openclaw_configured", "Writing AI provider environment...");
-      await SetupScripts.writeOpenClawEnvFile(ssh, agentConfig);
+      await SetupScripts.writeOpenClawEnvFile(ssh, agentConfig, username);
     }
   }
 
@@ -744,6 +849,7 @@ export class DeploymentOrchestrator {
   private async startDaemon(): Promise<void> {
     const ssh = await this.ensureSSHConnected();
     const state = readDeploymentState(this.deploymentName);
+    const username = state.username;
 
     if (!state.serverIp) {
       throw new Error("Server IP not found");
@@ -751,7 +857,7 @@ export class DeploymentOrchestrator {
 
     // Step 1: Programmatically install the systemd daemon
     this.reportProgress("daemon_started", "Installing OpenClaw systemd service...");
-    await SetupScripts.installOpenClawDaemon(ssh);
+    await SetupScripts.installOpenClawDaemon(ssh, username);
 
     // Step 2: Start the daemon
     this.reportProgress("daemon_started", "Starting OpenClaw daemon...");
@@ -767,11 +873,6 @@ export class DeploymentOrchestrator {
     );
 
     if (wantsOnboard) {
-      const keyPair = loadSSHKeyPair(this.deploymentName);
-      if (!keyPair) {
-        throw new Error("SSH key pair not found");
-      }
-
       this.reportProgress("daemon_started", "Opening terminal for optional OpenClaw onboard...");
       await this.onSpawnTerminal(
         this.deploymentName,
@@ -784,9 +885,13 @@ export class DeploymentOrchestrator {
       const freshSsh = await this.ensureSSHConnected();
       await new Promise((resolve) => setTimeout(resolve, 3000));
 
-      const statusResult = await freshSsh.exec("systemctl is-active openclaw || true");
+      const statusResult = await freshSsh.exec(
+        "sudo systemctl is-active openclaw 2>/dev/null || systemctl is-active openclaw || true"
+      );
       if (!statusResult.stdout.includes("active")) {
-        await freshSsh.exec("systemctl restart openclaw || true");
+        await freshSsh.exec(
+          "sudo systemctl restart openclaw 2>/dev/null || systemctl restart openclaw || true"
+        );
         await new Promise((resolve) => setTimeout(resolve, 2000));
       }
     }
@@ -797,13 +902,14 @@ export class DeploymentOrchestrator {
   private reportProgress(step: CheckpointName, message: string): void {
     const state = readDeploymentState(this.deploymentName);
     const completedSteps = state.checkpoints.map((cp) => cp.name);
-    const currentIndex = CHECKPOINT_ORDER.indexOf(step);
-    const progress = (currentIndex / (CHECKPOINT_ORDER.length - 1)) * 100;
+    const checkpointOrder = this.getCheckpointOrder();
+    const currentIndex = checkpointOrder.indexOf(step);
+    const progress = (currentIndex / (checkpointOrder.length - 1)) * 100;
 
     this.onProgress({
       currentStep: step,
       completedSteps,
-      totalSteps: CHECKPOINT_ORDER.length,
+      totalSteps: checkpointOrder.length,
       progress,
       message,
     });
@@ -816,6 +922,7 @@ export class DeploymentOrchestrator {
       ssh_connected: "Connecting via SSH",
       swap_configured: "Setting up swap memory",
       system_updated: "Updating system packages",
+      dependencies_installed: "Installing required dependencies",
       nvm_installed: "Installing NVM",
       node_installed: "Installing Node.js",
       pnpm_installed: "Installing pnpm",
@@ -826,6 +933,7 @@ export class DeploymentOrchestrator {
       tailscale_authenticated: "Authenticating Tailscale",
       tailscale_configured: "Configuring Tailscale",
       daemon_started: "Starting OpenClaw daemon",
+      channel_paired: "Pairing Telegram channel",
       completed: "Deployment complete",
     };
     return descriptions[checkpoint] || checkpoint;

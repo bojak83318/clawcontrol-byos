@@ -1,9 +1,9 @@
 import { z } from "zod";
 
 // Provider types
-export type Provider = "hetzner" | "digitalocean" | "vultr";
+export type Provider = "hetzner" | "digitalocean" | "vultr" | "byos";
 
-export const ProviderSchema = z.enum(["hetzner", "digitalocean", "vultr"]);
+export const ProviderSchema = z.enum(["hetzner", "digitalocean", "vultr", "byos"]);
 
 // Deployment status
 export type DeploymentStatus =
@@ -31,6 +31,7 @@ export type CheckpointName =
   | "ssh_connected"
   | "swap_configured"
   | "system_updated"
+  | "dependencies_installed"
   | "nvm_installed"
   | "node_installed"
   | "pnpm_installed"
@@ -50,6 +51,7 @@ export const CheckpointNameSchema = z.enum([
   "ssh_connected",
   "swap_configured",
   "system_updated",
+  "dependencies_installed",
   "nvm_installed",
   "node_installed",
   "pnpm_installed",
@@ -89,6 +91,13 @@ export const DigitalOceanConfigSchema = z.object({
 });
 
 export type DigitalOceanConfig = z.infer<typeof DigitalOceanConfigSchema>;
+
+// BYOS (Bring Your Own Server) local deployment config
+export const BYOSConfigSchema = z.object({
+  target: z.string().default("127.0.0.1"),
+});
+
+export type BYOSConfig = z.infer<typeof BYOSConfigSchema>;
 
 // DigitalOcean API types
 export interface DODroplet {
@@ -170,6 +179,7 @@ export const DeploymentConfigSchema = z.object({
   createdAt: z.string(),
   hetzner: HetznerConfigSchema.optional(),
   digitalocean: DigitalOceanConfigSchema.optional(),
+  byos: BYOSConfigSchema.optional(),
   openclawConfig: OpenClawConfigSchema,
   openclawAgent: OpenClawAgentConfigSchema.optional(),
   skipTailscale: z.boolean().optional(),
@@ -182,6 +192,7 @@ export const DeploymentStateSchema = z.object({
   status: DeploymentStatusSchema,
   serverId: z.string().optional(),
   serverIp: z.string().optional(),
+  username: z.string().optional(),
   tailscaleIp: z.string().optional(),
   sshKeyId: z.string().optional(),
   sshKeyFingerprint: z.string().optional(),

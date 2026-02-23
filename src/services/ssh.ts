@@ -1,6 +1,8 @@
 import { Client, type ConnectConfig, type ClientChannel } from "ssh2";
 import { generateKeyPairSync, randomBytes } from "crypto";
 import { readFileSync, writeFileSync, chmodSync, existsSync } from "fs";
+import { homedir } from "os";
+import { join } from "path";
 import { getSSHKeyPath, getSSHPubKeyPath, getSSHDir } from "./config.js";
 import { mkdirSync } from "fs";
 
@@ -179,6 +181,24 @@ export function loadSSHKeyPair(deploymentName: string): SSHKeyPair | null {
   return {
     privateKey: readFileSync(privateKeyPath, "utf-8"),
     publicKey: readFileSync(publicKeyPath, "utf-8"),
+  };
+}
+
+/**
+ * Load the user's default system SSH key pair (~/.ssh/id_ed25519)
+ */
+export function loadSystemSSHKey(): SSHKeyPair | null {
+  const sshDir = join(homedir(), ".ssh");
+  const privateKeyPath = join(sshDir, "id_ed25519");
+  const publicKeyPath = join(sshDir, "id_ed25519.pub");
+
+  if (!existsSync(privateKeyPath)) {
+    return null;
+  }
+
+  return {
+    privateKey: readFileSync(privateKeyPath, "utf-8"),
+    publicKey: existsSync(publicKeyPath) ? readFileSync(publicKeyPath, "utf-8") : "",
   };
 }
 

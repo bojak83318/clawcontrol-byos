@@ -3,12 +3,13 @@ export * from "./digitalocean/index.js";
 
 import type { Provider } from "../types/index.js";
 
-export const SUPPORTED_PROVIDERS: Provider[] = ["hetzner", "digitalocean"];
+export const SUPPORTED_PROVIDERS: Provider[] = ["hetzner", "digitalocean", "byos"];
 
 export const PROVIDER_NAMES: Record<Provider, string> = {
   hetzner: "Hetzner Cloud",
   digitalocean: "DigitalOcean",
   vultr: "Vultr",
+  byos: "Current Machine (Local)",
 };
 
 export function isProviderSupported(provider: Provider): boolean {

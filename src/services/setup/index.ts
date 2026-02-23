@@ -16,6 +16,25 @@ async function execOrFail(
   return result.stdout;
 }
 
+function getUserHome(username?: string): string {
+  if (!username || username === "root") return "/root";
+  return `/home/${username}`;
+}
+
+async function getPrivilegePrefix(ssh: SSHConnection): Promise<string> {
+  const id = await ssh.exec("id -u");
+  if (id.code === 0 && id.stdout.trim() === "0") {
+    return "";
+  }
+
+  const sudoCheck = await ssh.exec("command -v sudo >/dev/null 2>&1");
+  if (sudoCheck.code === 0) {
+    return "sudo ";
+  }
+
+  throw new Error("Administrative privileges required (root or sudo) for this step");
+}
+
 /**
  * Setup 4GB swap file for low memory servers
  */
@@ -26,20 +45,21 @@ export async function setupSwap(ssh: SSHConnection): Promise<void> {
     return; // Swap already configured
   }
 
+  const sudoPrefix = await getPrivilegePrefix(ssh);
   const commands = [
     // Create 4GB swap file
-    "fallocate -l 4G /swapfile",
+    `${sudoPrefix}fallocate -l 4G /swapfile`,
     // Set permissions
-    "chmod 600 /swapfile",
+    `${sudoPrefix}chmod 600 /swapfile`,
     // Setup swap area
-    "mkswap /swapfile",
+    `${sudoPrefix}mkswap /swapfile`,
     // Enable swap
-    "swapon /swapfile",
+    `${sudoPrefix}swapon /swapfile`,
     // Make permanent
-    "echo '/swapfile none swap sw 0 0' >> /etc/fstab",
+    `${sudoPrefix}bash -lc 'grep -q \"^/swapfile none swap sw 0 0$\" /etc/fstab || echo \"/swapfile none swap sw 0 0\" >> /etc/fstab'`,
     // Increase swappiness
-    "sysctl vm.swappiness=100",
-    "echo 'vm.swappiness=100' >> /etc/sysctl.conf",
+    `${sudoPrefix}sysctl vm.swappiness=100`,
+    `${sudoPrefix}bash -lc 'grep -q \"^vm.swappiness=100$\" /etc/sysctl.conf || echo \"vm.swappiness=100\" >> /etc/sysctl.conf'`,
   ];
 
   for (const cmd of commands) {
@@ -57,27 +77,93 @@ export async function setupSwap(ssh: SSHConnection): Promise<void> {
  * Update system packages
  */
 export async function updateSystem(ssh: SSHConnection): Promise<void> {
-  // Set non-interactive mode for apt
-  const aptEnv = "DEBIAN_FRONTEND=noninteractive";
+  const sudoPrefix = await getPrivilegePrefix(ssh);
+  const pkgManager = await ssh.exec("if command -v apt-get >/dev/null 2>&1; then echo apt; elif command -v dnf >/dev/null 2>&1; then echo dnf; elif command -v yum >/dev/null 2>&1; then echo yum; fi");
+  const manager = pkgManager.stdout.trim();
 
-  await execOrFail(
-    ssh,
-    `${aptEnv} apt-get update`,
-    "Failed to update package lists"
-  );
+  if (manager === "apt") {
+    const aptEnv = "DEBIAN_FRONTEND=noninteractive";
+    await execOrFail(
+      ssh,
+      `${sudoPrefix}${aptEnv} apt-get update`,
+      "Failed to update package lists"
+    );
 
-  await execOrFail(
-    ssh,
-    `${aptEnv} apt-get upgrade -y`,
-    "Failed to upgrade packages"
-  );
+    await execOrFail(
+      ssh,
+      `${sudoPrefix}${aptEnv} apt-get upgrade -y`,
+      "Failed to upgrade packages"
+    );
+    return;
+  }
 
-  // Install essential dependencies
-  await execOrFail(
-    ssh,
-    `${aptEnv} apt-get install -y curl wget git build-essential`,
-    "Failed to install essential packages"
-  );
+  if (manager === "dnf" || manager === "yum") {
+    await execOrFail(ssh, `${sudoPrefix}${manager} -y update`, "Failed to update system packages");
+    return;
+  }
+
+  throw new Error("Unsupported package manager: could not detect apt, dnf, or yum");
+}
+
+/**
+ * Check for required system dependencies and return missing package names.
+ */
+export async function checkDependencies(ssh: SSHConnection): Promise<string[]> {
+  const deps = ["curl", "wget", "git", "unzip", "build-essential"];
+  const missing: string[] = [];
+
+  for (const dep of deps) {
+    if (dep === "build-essential") {
+      const buildTools = await ssh.exec("command -v make >/dev/null 2>&1 && command -v gcc >/dev/null 2>&1");
+      if (buildTools.code !== 0) {
+        missing.push(dep);
+      }
+      continue;
+    }
+
+    const result = await ssh.exec(`command -v ${dep} >/dev/null 2>&1`);
+    if (result.code !== 0) {
+      missing.push(dep);
+    }
+  }
+
+  return missing;
+}
+
+/**
+ * Install required dependencies using apt, dnf, or yum depending on host OS.
+ */
+export async function installDependencies(ssh: SSHConnection, deps: string[]): Promise<void> {
+  if (deps.length === 0) return;
+
+  const sudoPrefix = await getPrivilegePrefix(ssh);
+  const pkgManager = await ssh.exec("if command -v apt-get >/dev/null 2>&1; then echo apt; elif command -v dnf >/dev/null 2>&1; then echo dnf; elif command -v yum >/dev/null 2>&1; then echo yum; fi");
+  const manager = pkgManager.stdout.trim();
+
+  if (manager === "apt") {
+    const aptDeps = deps.map((dep) => (dep === "build-essential" ? "build-essential" : dep));
+    const aptEnv = "DEBIAN_FRONTEND=noninteractive";
+    await execOrFail(
+      ssh,
+      `${sudoPrefix}${aptEnv} apt-get update && ${sudoPrefix}${aptEnv} apt-get install -y ${aptDeps.join(" ")}`,
+      "Failed to install dependencies via apt"
+    );
+    return;
+  }
+
+  if (manager === "dnf" || manager === "yum") {
+    const rpmDeps = deps.flatMap((dep) =>
+      dep === "build-essential" ? ["gcc", "gcc-c++", "make"] : [dep]
+    );
+    await execOrFail(
+      ssh,
+      `${sudoPrefix}${manager} install -y ${rpmDeps.join(" ")}`,
+      `Failed to install dependencies via ${manager}`
+    );
+    return;
+  }
+
+  throw new Error("Unsupported package manager: could not detect apt, dnf, or yum");
 }
 
 /**
@@ -181,6 +267,7 @@ export async function installChrome(ssh: SSHConnection): Promise<void> {
   }
 
   const aptEnv = "DEBIAN_FRONTEND=noninteractive";
+  const sudoPrefix = await getPrivilegePrefix(ssh);
 
   // Download Chrome
   await execOrFail(
@@ -192,7 +279,7 @@ export async function installChrome(ssh: SSHConnection): Promise<void> {
   // Install Chrome (apt install will handle dependencies)
   await execOrFail(
     ssh,
-    `${aptEnv} apt-get install -y /tmp/chrome.deb`,
+    `${sudoPrefix}${aptEnv} apt-get install -y /tmp/chrome.deb`,
     "Failed to install Google Chrome"
   );
 
@@ -241,10 +328,13 @@ export async function configureOpenClaw(
   ssh: SSHConnection,
   customConfig?: OpenClawConfig,
   agentConfig?: OpenClawAgentConfig,
-  gatewayToken?: string
+  gatewayToken?: string,
+  username?: string
 ): Promise<void> {
+  const userHome = getUserHome(username);
+
   // Ensure config directory exists
-  await ssh.exec("mkdir -p ~/.openclaw");
+  await ssh.exec(`mkdir -p ${userHome}/.openclaw`);
 
   // Build the configuration object
   const config: Record<string, unknown> = {
@@ -294,7 +384,7 @@ export async function configureOpenClaw(
         subagents: {
           maxConcurrent: 8,
         },
-        workspace: "/root/.openclaw/workspace",
+        workspace: `${userHome}/.openclaw/workspace`,
         models: {
           [`${agentConfig.aiProvider}/auto`]: {
             alias: agentConfig.aiProvider.charAt(0).toUpperCase() + agentConfig.aiProvider.slice(1),
@@ -361,14 +451,14 @@ export async function configureOpenClaw(
   const configJson = JSON.stringify(config, null, 2);
   await execOrFail(
     ssh,
-    `cat > ~/.openclaw/openclaw.json << 'EOFCONFIG'
+    `cat > ${userHome}/.openclaw/openclaw.json << 'EOFCONFIG'
 ${configJson}
 EOFCONFIG`,
     "Failed to write OpenClaw configuration"
   );
 
   // Verify config was written
-  const verifyResult = await ssh.exec("cat ~/.openclaw/openclaw.json");
+  const verifyResult = await ssh.exec(`cat ${userHome}/.openclaw/openclaw.json`);
   if (verifyResult.code !== 0 || !verifyResult.stdout.includes("browser")) {
     throw new Error("OpenClaw configuration verification failed");
   }
@@ -384,15 +474,17 @@ export async function installTailscale(ssh: SSHConnection): Promise<void> {
     return; // Tailscale already installed
   }
 
+  const sudoPrefix = await getPrivilegePrefix(ssh);
+
   await execOrFail(
     ssh,
-    "curl -fsSL https://tailscale.com/install.sh | sh",
+    `curl -fsSL https://tailscale.com/install.sh | ${sudoPrefix}sh`,
     "Failed to install Tailscale"
   );
 
   // Enable and start tailscaled service
-  await ssh.exec("systemctl enable tailscaled");
-  await ssh.exec("systemctl start tailscaled");
+  await ssh.exec(`${sudoPrefix}systemctl enable tailscaled`);
+  await ssh.exec(`${sudoPrefix}systemctl start tailscaled`);
 
   // Verify installation
   const verifyResult = await ssh.exec("tailscale --version");
@@ -475,6 +567,8 @@ export async function waitForTailscaleAuth(
  * Returns the Tailscale IP address
  */
 export async function configureTailscaleServe(ssh: SSHConnection): Promise<string> {
+  const sudoPrefix = await getPrivilegePrefix(ssh);
+
   // Get Tailscale IP
   const ipResult = await ssh.exec("tailscale ip -4");
   if (ipResult.code !== 0 || !ipResult.stdout.trim()) {
@@ -485,7 +579,7 @@ export async function configureTailscaleServe(ssh: SSHConnection): Promise<strin
   // Configure Tailscale serve for the gateway port
   await execOrFail(
     ssh,
-    "tailscale serve --bg 18789",
+    `${sudoPrefix}tailscale serve --bg 18789`,
     "Failed to configure Tailscale serve"
   );
 
@@ -497,7 +591,8 @@ export async function configureTailscaleServe(ssh: SSHConnection): Promise<strin
  */
 export async function writeOpenClawEnvFile(
   ssh: SSHConnection,
-  agentConfig: OpenClawAgentConfig
+  agentConfig: OpenClawAgentConfig,
+  username?: string
 ): Promise<void> {
   // Map provider name to environment variable name
   const envVarMap: Record<string, string> = {
@@ -515,21 +610,22 @@ export async function writeOpenClawEnvFile(
 ${envVarName}=${agentConfig.aiApiKey}
 `;
 
-  await ssh.exec("mkdir -p ~/.openclaw");
+  const userHome = getUserHome(username);
+  await ssh.exec(`mkdir -p ${userHome}/.openclaw`);
 
   await execOrFail(
     ssh,
-    `cat > ~/.openclaw/.env << 'EOFENV'
+    `cat > ${userHome}/.openclaw/.env << 'EOFENV'
 ${envContent}
 EOFENV`,
     "Failed to write OpenClaw environment file"
   );
 
   // Set secure permissions
-  await ssh.exec("chmod 600 ~/.openclaw/.env");
+  await ssh.exec(`chmod 600 ${userHome}/.openclaw/.env`);
 
   // Verify env was written
-  const verifyResult = await ssh.exec("cat ~/.openclaw/.env");
+  const verifyResult = await ssh.exec(`cat ${userHome}/.openclaw/.env`);
   if (verifyResult.code !== 0 || !verifyResult.stdout.includes(envVarName)) {
     throw new Error("OpenClaw environment file verification failed");
   }
@@ -538,8 +634,14 @@ EOFENV`,
 /**
  * Programmatically install and enable the OpenClaw systemd daemon service
  */
-export async function installOpenClawDaemon(ssh: SSHConnection): Promise<void> {
+export async function installOpenClawDaemon(
+  ssh: SSHConnection,
+  username?: string
+): Promise<void> {
   const nvmPrefix = "source ~/.nvm/nvm.sh &&";
+  const sudoPrefix = await getPrivilegePrefix(ssh);
+  const serviceUser = username || (await ssh.exec("whoami")).stdout.trim() || "root";
+  const userHome = getUserHome(serviceUser);
 
   // Resolve the openclaw binary path
   const whichResult = await ssh.exec(`${nvmPrefix} which openclaw`);
@@ -563,12 +665,12 @@ After=network.target
 
 [Service]
 Type=simple
-User=root
-WorkingDirectory=/root
-EnvironmentFile=/root/.openclaw/.env
+User=${serviceUser}
+WorkingDirectory=${userHome}
+EnvironmentFile=${userHome}/.openclaw/.env
 Environment=PATH=${nodeBinDir}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-Environment=HOME=/root
-Environment=NVM_DIR=/root/.nvm
+Environment=HOME=${userHome}
+Environment=NVM_DIR=${userHome}/.nvm
 ExecStart=${openclawBin} gateway --port 18789
 Restart=on-failure
 RestartSec=5
@@ -582,24 +684,25 @@ WantedBy=multi-user.target
   // Write the service file
   await execOrFail(
     ssh,
-    `cat > /etc/systemd/system/openclaw.service << 'EOFSERVICE'
+    `${sudoPrefix}tee /etc/systemd/system/openclaw.service >/dev/null << 'EOFSERVICE'
 ${serviceUnit}
 EOFSERVICE`,
     "Failed to write OpenClaw systemd service"
   );
 
   // Reload systemd
-  await execOrFail(ssh, "systemctl daemon-reload", "Failed to reload systemd");
+  await execOrFail(ssh, `${sudoPrefix}systemctl daemon-reload`, "Failed to reload systemd");
 
   // Enable the service
-  await execOrFail(ssh, "systemctl enable openclaw", "Failed to enable OpenClaw service");
+  await execOrFail(ssh, `${sudoPrefix}systemctl enable openclaw`, "Failed to enable OpenClaw service");
 }
 
 /**
  * Start the OpenClaw daemon and verify it is running
  */
 export async function startOpenClawDaemon(ssh: SSHConnection): Promise<void> {
-  await execOrFail(ssh, "systemctl start openclaw", "Failed to start OpenClaw daemon");
+  const sudoPrefix = await getPrivilegePrefix(ssh);
+  await execOrFail(ssh, `${sudoPrefix}systemctl start openclaw`, "Failed to start OpenClaw daemon");
 
   // Wait a moment for service to stabilize
   await new Promise((resolve) => setTimeout(resolve, 3000));
@@ -607,7 +710,7 @@ export async function startOpenClawDaemon(ssh: SSHConnection): Promise<void> {
   // Verify the daemon is running
   const statusResult = await ssh.exec("systemctl is-active openclaw || true");
   if (!statusResult.stdout.includes("active")) {
-    const logs = await ssh.exec("journalctl -u openclaw -n 20 --no-pager || true");
+    const logs = await ssh.exec(`${sudoPrefix}journalctl -u openclaw -n 20 --no-pager || true`);
     throw new Error(`OpenClaw daemon not running after start. Logs: ${logs.stdout}`);
   }
 }
@@ -672,9 +775,10 @@ export async function getOpenClawLogs(
  * Restart OpenClaw daemon
  */
 export async function restartOpenClawDaemon(ssh: SSHConnection): Promise<void> {
+  const sudoPrefix = await getPrivilegePrefix(ssh);
   await execOrFail(
     ssh,
-    "systemctl restart openclaw",
+    `${sudoPrefix}systemctl restart openclaw`,
     "Failed to restart OpenClaw daemon"
   );
 }
